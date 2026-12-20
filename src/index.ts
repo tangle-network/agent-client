@@ -16,12 +16,15 @@
 
 export interface AgentInfo {
   slug: string
-  pricing: {
+  name?: string
+  operator_api?: string
+  instructions?: string
+  pricing?: {
     per_token_usd: number
     currency: string
     platform_fee_percent: number
   }
-  hosting: {
+  hosting?: {
     mode: 'sovereign' | 'centralized'
     endpoint: string
   }
@@ -368,7 +371,9 @@ export class AgentClient {
     if (location) {
       try {
         const link = new URL(location, url)
-        if (link.origin === new URL(url).origin && !link.username && !link.password) receipt.url = link.href
+        const threads = link.searchParams.getAll('threadId')
+        const same = !threads.length || (threads.length === 1 && threads[0] === threadId)
+        if (same && link.origin === new URL(url).origin && !link.username && !link.password) receipt.url = link.href
       } catch { /* A malformed Location is never a continuation link. */ }
     }
     if (!res.ok) {
@@ -383,6 +388,10 @@ export class AgentClient {
     try {
       const { res, receipt } = await this.post(slug, messages, { ...opts, stream: false })
       const body = await res.json().catch(() => null)
+      if ((receipt.threadId && body?.thread_id != null && body.thread_id !== receipt.threadId) ||
+          (receipt.turnId && body?.turn_id != null && body.turn_id !== receipt.turnId)) {
+        throw new AgentClientError('The answer does not match the turn receipt', 502)
+      }
       const choice = body?.choices?.[0]
       const content = choice?.message?.content
       if (typeof content !== 'string' || !content.trim() || choice.finish_reason !== 'stop') {

@@ -29,7 +29,7 @@ Each POST gets an idempotency key. By default the client sends a message once. F
 
 ## Chat and streaming
 
-`chat` returns a string. It reads a stream by default. Pass `stream: false` to request a single JSON completion.
+`chat` returns a string. It reads a stream by default. Pass `stream: false` to request a single JSON completion. Check for `pricing` and `hosting` before reading those fields from discovery. An agent app may omit them.
 
 ```ts
 import { AgentClient } from '@tangle-network/agent-client'

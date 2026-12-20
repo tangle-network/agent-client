@@ -238,9 +238,14 @@ describe('saved text turns', () => {
     await expect(client({}).ask('disco', 'Check')).rejects.toThrow(/complete text/)
     await expect(client({}).ask('disco', 'Check', same)).rejects.toThrow(/confirm/)
     await expect(client({ 'x-tangle-thread-id': 'another' }).ask('disco', 'Check', same)).rejects.toThrow(/another conversation/)
-    const refused = client({ 'x-tangle-thread-id': 'one', 'x-tangle-turn-id': turnId, location: 'https://another.example/' },
-      409, { error: { code: 'operator.pending' } })
-    await expect(refused.ask('disco', 'Check', same)).rejects.toMatchObject({ status: 409, receipt: { threadId: 'one', turnId } })
+    const headers = { 'x-tangle-thread-id': 'one', 'x-tangle-turn-id': turnId }
+    await expect(client(headers, 200, { thread_id: 'two' }).ask('disco', 'Check', same)).rejects.toThrow(/receipt/)
+    for (const location of ['https://another.example/', '/?threadId=two', '/?threadId=one&threadId=two', 'https://[']) {
+      const refused = client({ ...headers, location }, 409, { error: { code: 'operator.input_required' } })
+      const result = refused.ask('disco', 'Check', same)
+      await expect(result).rejects.toMatchObject({ status: 409, receipt: { threadId: 'one', turnId } })
+      await expect(result).rejects.not.toHaveProperty('receipt.url')
+    }
   })
 })
 
@@ -251,7 +256,7 @@ describe('discover', () => {
     const client = new AgentClient(baseUrl)
     const info = await client.discover('test-agent')
     expect(info.slug).toBe('test-agent')
-    expect(info.pricing.per_token_usd).toBe(0.00002)
+    expect(info.pricing?.per_token_usd).toBe(0.00002)
     expect(info.openai_compatible).toBe(true)
   })
 
