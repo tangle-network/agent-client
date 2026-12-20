@@ -57,7 +57,23 @@ export interface ChatOptions extends AuthOptions {
   stream?: boolean
   temperature?: number
   maxTokens?: number
+  /** Continue one saved conversation without replaying its transcript. */
+  threadId?: string
+  /** Stable UUID for this message. Supply only when the server supports idempotent retries. */
+  turnId?: string
 }
+
+export interface ChatReceipt {
+  threadId?: string
+  turnId?: string
+  url?: string
+}
+
+/** A chat can have an answer even when a proposed action still needs a decision. */
+export type ChatAnswer = ChatReceipt & (
+  | { state: 'succeeded'; id: string; content: string; approvals: unknown[] }
+  | { state: 'working' | 'input-required'; threadId: string; turnId: string; url: string }
+)
 
 // --- Retry + resilience config ---
 
@@ -103,6 +119,8 @@ export interface AgentClientOptions {
 // --- Client ---
 
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/
+const THREAD = /^[A-Za-z0-9_-]{1,256}$/
+const TURN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
 const DEFAULT_RETRY_STATUSES = [408, 429, 500, 502, 503, 504]
 
@@ -120,9 +138,13 @@ export class AgentClient {
   private circuits = new Map<string, CircuitState>()
 
   constructor(baseUrl: string, options: AgentClientOptions = {}) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '')
-    if (!this.baseUrl.startsWith('https://') && !this.baseUrl.startsWith('http://localhost')) {
-      console.warn('[agent-client] WARNING: baseUrl is not HTTPS. API keys and payment credentials will be sent in cleartext.')
+    const address = new URL(baseUrl)
+    if (!['https:', 'http:'].includes(address.protocol) || address.username || address.password || /[?#\\]/.test(baseUrl)) {
+      throw new AgentClientError('Use an agent URL without credentials, query parameters or fragments', 400)
+    }
+    this.baseUrl = address.href.replace(/\/+$/, '')
+    if (this.insecure) {
+      console.warn('[agent-client] WARNING: use HTTPS to send API keys or payment credentials.')
     }
 
     this.retry = {
@@ -141,8 +163,17 @@ export class AgentClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch
   }
 
-  private validateSlug(slug: string): void {
+  private get insecure(): boolean {
+    const target = new URL(this.baseUrl)
+    return target.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(target.hostname)
+  }
+
+  private endpoint(slug: string): string {
     if (!SLUG_RE.test(slug)) throw new AgentClientError(`Invalid agent slug: ${slug}`, 400)
+    const target = /\/v1(?:\/agents\/([^/]+))?(\/chat\/completions)?$/.exec(this.baseUrl)
+    if (!target) return `${this.baseUrl}/v1/agents/${slug}/chat/completions`
+    if (target[1] && target[1] !== slug) throw new AgentClientError('The gateway URL names a different agent', 400)
+    return target[2] ? this.baseUrl : this.baseUrl + '/chat/completions'
   }
 
   private circuitFor(slug: string): CircuitState {
@@ -198,7 +229,7 @@ export class AgentClient {
    * fetch with retry + circuit breaker.
    * Throws AgentClientError on final failure (including circuit open).
    */
-  private async fetchWithRetry(slug: string, url: string, init: RequestInit): Promise<Response> {
+  private async fetchWithRetry(slug: string, url: string, init: RequestInit, replay = false): Promise<Response> {
     if (this.circuitIsOpen(slug)) {
       throw new AgentClientError(
         `Circuit breaker open for ${slug} — too many consecutive failures`,
@@ -207,14 +238,17 @@ export class AgentClient {
     }
 
     const method = init.method ?? 'GET'
+    // A gateway may charge before the response arrives. Only callers that know
+    // the server deduplicates their turn can opt a POST into retries.
+    const retries = method === 'GET' || replay ? this.retry.maxRetries : 0
     let lastError: Error | null = null
 
-    for (let attempt = 0; attempt <= this.retry.maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
       const startMs = Date.now()
       this.observer.onRequest?.({ slug, attempt, method, url })
 
       try {
-        const res = await this.fetchImpl(url, init)
+        const res = await this.fetchImpl(url, { ...init, redirect: 'error', credentials: 'omit' })
         const durationMs = Date.now() - startMs
         const requestId = res.headers.get('X-Request-Id') ?? undefined
         this.observer.onResponse?.({ slug, attempt, status: res.status, durationMs, requestId })
@@ -225,7 +259,8 @@ export class AgentClient {
         }
 
         // Retry on transient failures
-        if (this.retry.retryStatuses.includes(res.status) && attempt < this.retry.maxRetries) {
+        if (attempt < retries && res.headers.get('x-should-retry') !== 'false' && this.retry.retryStatuses.includes(res.status)) {
+          await res.body?.cancel()
           const retryAfterHeader = res.headers.get('Retry-After')
           const retryAfterSeconds = retryAfterHeader ? parseInt(retryAfterHeader, 10) : undefined
           const delayMs = this.computeDelay(attempt, retryAfterSeconds)
@@ -240,11 +275,11 @@ export class AgentClient {
         if (res.status >= 500) this.recordFailure(slug)
         return res
       } catch (err) {
-        // Network error — always retriable
+        // A disconnected POST may already have reached the agent.
         const error = err instanceof Error ? err : new Error(String(err))
         lastError = error
         this.observer.onError?.({ slug, attempt, error })
-        if (attempt < this.retry.maxRetries) {
+        if (attempt < retries) {
           const delayMs = this.computeDelay(attempt)
           this.observer.onRetry?.({ slug, attempt, nextAttempt: attempt + 1, delayMs, reason: 'network_error' })
           await sleep(delayMs)
@@ -262,8 +297,7 @@ export class AgentClient {
 
   /** Discover agent metadata (no auth required) */
   async discover(slug: string): Promise<AgentInfo> {
-    this.validateSlug(slug)
-    const url = `${this.baseUrl}/v1/agents/${encodeURIComponent(slug)}/chat/completions`
+    const url = this.endpoint(slug)
     const res = await this.fetchWithRetry(slug, url, { method: 'GET' })
     if (!res.ok) {
       const body = await res.text().catch(() => '')
@@ -281,11 +315,23 @@ export class AgentClient {
     return chunks.join('')
   }
 
-  /** Stream chat response as async iterator of chunks */
-  async *chatStream(slug: string, messages: ChatMessage[], opts: ChatOptions = {}): AsyncGenerator<ChatChunk> {
-    this.validateSlug(slug)
+  /** Send one user message and retain the conversation link, review requests and turn state. */
+  async ask(slug: string, message: string, opts: AuthOptions & Pick<ChatOptions, 'turnId' | 'threadId'> = {}): Promise<ChatAnswer> {
+    return this.completion(slug, [{ role: 'user', content: message }], opts)
+  }
+
+  private async post(slug: string, messages: ChatMessage[], opts: ChatOptions) {
+    const url = this.endpoint(slug)
+    if (opts.threadId !== undefined && !THREAD.test(opts.threadId)) throw new AgentClientError('Invalid thread ID', 400)
+    if (opts.turnId !== undefined && !TURN.test(opts.turnId)) throw new AgentClientError('Invalid turn UUID', 400)
+    if (this.insecure && (opts.apiKey || opts.x402Signature || opts.mppCredential)) {
+      throw new AgentClientError('Use HTTPS or loopback for credentials', 400)
+    }
+    const turnId = opts.turnId?.toLowerCase() ?? crypto.randomUUID()
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
+      'Idempotency-Key': turnId,
+      ...(opts.threadId && { 'X-Tangle-Thread-Id': opts.threadId }),
     }
 
     // Auth
@@ -297,27 +343,72 @@ export class AgentClient {
       headers['Authorization'] = `Payment ${opts.mppMethod ?? 'blueprintevm'} ${opts.mppCredential}`
     }
 
-    const url = `${this.baseUrl}/v1/agents/${slug}/chat/completions`
     const res = await this.fetchWithRetry(slug, url, {
       method: 'POST',
       headers,
       body: JSON.stringify({
         model: slug,
         messages,
-        stream: true,
+        stream: opts.stream ?? true,
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
         ...(opts.maxTokens !== undefined ? { max_tokens: opts.maxTokens } : {}),
       }),
+    }, opts.turnId !== undefined).catch(error => {
+      if (error instanceof AgentClientError && error.status === 0) error.requestedTurnId = turnId
+      throw error
     })
-
+    const threadId = res.headers.get('x-tangle-thread-id') ?? undefined
+    const confirmed = res.headers.get('x-tangle-turn-id') ?? undefined
+    const location = res.headers.get('location')
+    if ((threadId && !THREAD.test(threadId)) || (confirmed && confirmed !== turnId) ||
+        (threadId && opts.threadId && opts.threadId !== threadId)) {
+      throw new AgentClientError('The response belongs to another conversation or turn', 502)
+    }
+    const receipt: ChatReceipt = { threadId, turnId: confirmed }
+    if (location && URL.canParse(location, url)) {
+      const link = new URL(location, url)
+      if (link.origin === new URL(url).origin && !link.username && !link.password) receipt.url = link.href
+    }
     if (!res.ok) {
       const body = await res.text().catch(() => '')
-      throw new AgentClientError(
-        res.status === 402 ? 'Payment required' : `Chat failed: ${res.status}`,
-        res.status,
-        body,
-      )
+      throw new AgentClientError(res.status === 402 ? 'Payment required' : `Chat failed: ${res.status}`, res.status, body, receipt)
     }
+    if (opts.threadId && !threadId) throw new AgentClientError('The agent did not confirm the requested conversation', 502)
+    return { res, receipt }
+  }
+
+  private async completion(slug: string, messages: ChatMessage[], opts: ChatOptions): Promise<ChatAnswer> {
+    try {
+      const { res, receipt } = await this.post(slug, messages, { ...opts, stream: false })
+      const body = await res.json().catch(() => null)
+      const choice = body?.choices?.[0]
+      const content = choice?.message?.content
+      if (typeof content !== 'string' || !content.trim() || choice.finish_reason !== 'stop') {
+        throw new AgentClientError('The endpoint did not return a complete text answer', 502, undefined, receipt)
+      }
+      return { state: 'succeeded', ...receipt, content, id: typeof body.id === 'string' ? body.id : '',
+        approvals: Array.isArray(body.approvals) ? body.approvals : [] }
+    } catch (err) {
+      if (!(err instanceof AgentClientError) || err.status !== 409) throw err
+      const { turnId, threadId, url } = err.receipt ?? {}
+      let code: unknown
+      try { code = JSON.parse(err.body ?? '').error?.code } catch { throw err }
+      if (!turnId || !threadId || !url || (code !== 'operator.pending' && code !== 'operator.input_required')) throw err
+      return { state: code === 'operator.pending' ? 'working' : 'input-required', turnId, threadId, url }
+    }
+  }
+
+  /** Stream chat response as async iterator of chunks */
+  async *chatStream(slug: string, messages: ChatMessage[], opts: ChatOptions = {}): AsyncGenerator<ChatChunk> {
+    if (opts.stream === false) {
+      const result = await this.completion(slug, messages, opts)
+      if (result.state !== 'succeeded') {
+        throw new AgentClientError(`Chat is ${result.state}`, 409, undefined, result)
+      }
+      yield { id: result.id, content: result.content, finishReason: 'stop' }
+      return
+    }
+    const { res } = await this.post(slug, messages, opts)
 
     const reader = res.body?.getReader()
     if (!reader) throw new AgentClientError('No response body', 0)
@@ -366,8 +457,10 @@ export class AgentClient {
 export class AgentClientError extends Error {
   status: number
   body?: string
+  /** A disconnected request may have succeeded. Check this UUID before resending. */
+  requestedTurnId?: string
 
-  constructor(message: string, status: number, body?: string) {
+  constructor(message: string, status: number, body?: string, readonly receipt?: ChatReceipt) {
     super(message)
     this.name = 'AgentClientError'
     this.status = status

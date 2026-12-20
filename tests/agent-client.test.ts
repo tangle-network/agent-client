@@ -58,10 +58,22 @@ function buildApp() {
     return c.json(state.discoveryResponse)
   })
 
-  app.post('/v1/agents/:slug/chat/completions', async (c) => {
+  app.on('POST', ['/v1/agents/:slug/chat/completions', '/v1/chat/completions'], async (c) => {
     const headersObj: Record<string, string> = {}
     c.req.raw.headers.forEach((v, k) => { headersObj[k] = v })
     state.lastRequest = { headers: headersObj, body: await c.req.text() }
+
+    if (JSON.parse(state.lastRequest.body).stream === false) {
+      const thread = c.req.header('X-Tangle-Thread-Id') ?? 'saved'
+      c.header('X-Tangle-Thread-Id', thread)
+      c.header('X-Tangle-Turn-Id', c.req.header('Idempotency-Key')!)
+      c.header('Location', '/?threadId=' + thread)
+      c.header('X-Should-Retry', 'false')
+      if (state.chatStatus === 200) {
+        return c.json({ id: 'chatcmpl-1', choices: [{ message: { content: state.chatChunks.join('') }, finish_reason: 'stop' }],
+          approvals: [{ id: 'review', decidedBy: 'owner' }] })
+      }
+    }
 
     if (state.chatStatus !== 200) {
       return c.json(state.chatErrorBody ?? { error: { message: `status ${state.chatStatus}` } }, state.chatStatus as 400)
@@ -142,6 +154,83 @@ describe('AgentClient constructor', () => {
     new AgentClient('http://localhost:3000')
     expect(warnSpy).not.toHaveBeenCalled()
     warnSpy.mockRestore()
+  })
+})
+
+describe('saved text turns', () => {
+  const messages = [{ role: 'user', content: 'Check a claim' }] as const
+  const turnId = 'dd036bf0-7492-448c-9091-bebc26ca1d98'
+  const same = { apiKey: 'key', threadId: 'one', turnId }
+
+  it.each(['', '/v1', '/v1/chat/completions', '/v1/agents/disco', '/v1/agents/disco/chat/completions'])(
+    'keeps the answer, review and continuation link via %s', async path => {
+      const client = new AgentClient(baseUrl + path)
+      const answer = await client.ask('disco', messages[0].content, same)
+      expect(JSON.parse(state.lastRequest!.body)).toEqual({ model: 'disco', stream: false, messages })
+      expect(state.lastRequest!.headers.authorization).toBe('Bearer key')
+      expect(answer).toEqual({ state: 'succeeded', id: 'chatcmpl-1', content: 'Hello, world!', turnId, threadId: 'one',
+        url: baseUrl + '/?threadId=one', approvals: [{ id: 'review', decidedBy: 'owner' }] })
+    })
+
+  it('honors stream false and keeps the text API', async () => {
+    const client = new AgentClient(baseUrl)
+    expect(await client.chat('disco', [...messages], { stream: false })).toBe('Hello, world!')
+    expect(state.lastRequest!.headers['idempotency-key']).toMatch(/^[a-f0-9-]{36}$/)
+  })
+
+  it.each([['operator.pending', 'working'], ['operator.input_required', 'input-required']])(
+    'keeps the receipt for %s', async (code, expected) => {
+      state.chatStatus = 409
+      state.chatErrorBody = { error: { code } }
+      const client = new AgentClient(baseUrl)
+      const result = { state: expected, threadId: 'one', turnId, url: baseUrl + '/?threadId=one' }
+      await expect(client.ask('disco', 'Check', same)).resolves.toEqual(result)
+      await expect(client.chat('disco', [...messages], { ...same, stream: false })).rejects.toMatchObject({ status: 409, receipt: result })
+    })
+
+  it('preserves a terminal refusal without spending another request, even for a named turn', async () => {
+    state.chatStatus = 429
+    const onRequest = vi.fn()
+    const client = new AgentClient(baseUrl, { observer: { onRequest } })
+    await expect(client.ask('disco', 'Check', same)).rejects.toMatchObject({ status: 429, receipt: { turnId, threadId: 'one' } })
+    expect(onRequest).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns the attempted UUID after a lost response and reuses the same key for an explicit retry', async () => {
+    const attempts: string[] = []
+    const client = new AgentClient(baseUrl, {
+      retry: { baseDelayMs: 1, maxRetries: 1 },
+      fetch: (input, init) => {
+        attempts.push(new Headers(init?.headers).get('idempotency-key')!)
+        if (attempts.length <= 2) throw new Error('Disconnected')
+        return fetch(input, init)
+      },
+    })
+    await expect(client.ask('disco', 'Check')).rejects.toMatchObject({ status: 0, requestedTurnId: expect.any(String) })
+    expect(attempts).toHaveLength(1)
+    await expect(client.ask('disco', 'Check', same)).resolves.toMatchObject({ state: 'succeeded' })
+    expect(attempts.slice(1)).toEqual([turnId, turnId])
+  })
+
+  it('refuses another destination or malformed identifiers before sending credentials', async () => {
+    expect(() => new AgentClient('https://user@example.com')).toThrow(/credentials/)
+    const client = new AgentClient(baseUrl + '/v1/agents/disco')
+    await expect(client.ask('other', 'Check', same)).rejects.toThrow(/different agent/)
+    await expect(client.ask('disco', 'Check', { threadId: 'a/b' })).rejects.toThrow(/thread ID/)
+    await expect(client.ask('disco', 'Check', { turnId: 'one' })).rejects.toThrow(/turn UUID/)
+    expect(state.lastRequest).toBeNull()
+  })
+
+  it('rejects incomplete, unrelated and unconfirmed answers', async () => {
+    const client = (headers: HeadersInit, status = 200, body: unknown = {}) => new AgentClient(baseUrl, {
+      fetch: async () => Response.json(body, { headers, status }),
+    })
+    await expect(client({}).ask('disco', 'Check')).rejects.toThrow(/complete text/)
+    await expect(client({}).ask('disco', 'Check', same)).rejects.toThrow(/confirm/)
+    await expect(client({ 'x-tangle-thread-id': 'another' }).ask('disco', 'Check', same)).rejects.toThrow(/another conversation/)
+    const refused = client({ 'x-tangle-thread-id': 'one', 'x-tangle-turn-id': turnId, location: 'https://another.example/' },
+      409, { error: { code: 'operator.pending' } })
+    await expect(refused.ask('disco', 'Check', same)).rejects.toMatchObject({ status: 409, receipt: { threadId: 'one', turnId } })
   })
 })
 
