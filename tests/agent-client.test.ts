@@ -178,6 +178,16 @@ describe('saved text turns', () => {
     expect(state.lastRequest!.headers['idempotency-key']).toMatch(/^[a-f0-9-]{36}$/)
   })
 
+  it('keeps streaming on Node without global Web Crypto', async () => {
+    vi.stubGlobal('crypto', undefined)
+    try {
+      expect(await new AgentClient(baseUrl).chat('test-agent', [...messages])).toBe('Hello, world!')
+      expect(state.lastRequest!.headers['idempotency-key']).toMatch(/^[a-f0-9-]{36}$/)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it.each([['operator.pending', 'working'], ['operator.input_required', 'input-required']])(
     'keeps the receipt for %s', async (code, expected) => {
       state.chatStatus = 409

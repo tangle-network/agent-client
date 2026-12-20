@@ -327,7 +327,7 @@ export class AgentClient {
     if (this.insecure && (opts.apiKey || opts.x402Signature || opts.mppCredential)) {
       throw new AgentClientError('Use HTTPS or loopback for credentials', 400)
     }
-    const turnId = opts.turnId?.toLowerCase() ?? crypto.randomUUID()
+    const turnId = opts.turnId?.toLowerCase() ?? globalThis.crypto?.randomUUID?.() ?? (await import('node:crypto')).randomUUID()
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'Idempotency-Key': turnId,
@@ -365,9 +365,11 @@ export class AgentClient {
       throw new AgentClientError('The response belongs to another conversation or turn', 502)
     }
     const receipt: ChatReceipt = { threadId, turnId: confirmed }
-    if (location && URL.canParse(location, url)) {
-      const link = new URL(location, url)
-      if (link.origin === new URL(url).origin && !link.username && !link.password) receipt.url = link.href
+    if (location) {
+      try {
+        const link = new URL(location, url)
+        if (link.origin === new URL(url).origin && !link.username && !link.password) receipt.url = link.href
+      } catch { /* A malformed Location is never a continuation link. */ }
     }
     if (!res.ok) {
       const body = await res.text().catch(() => '')
